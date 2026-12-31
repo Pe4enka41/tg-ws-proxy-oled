@@ -79,6 +79,7 @@ fun SettingsScreen(
     val cfEnabled by settingsStore.cfproxyEnabled.collectAsStateWithLifecycle(initialValue = true)
     val customDomainEnabled by settingsStore.customCfDomainEnabled.collectAsStateWithLifecycle(initialValue = false)
     val customDomain by settingsStore.customCfDomain.collectAsStateWithLifecycle(initialValue = "")
+    val cfWorkerDomains by settingsStore.cfWorkerDomains.collectAsStateWithLifecycle(initialValue = "")
     val autoStart by settingsStore.autoStartOnBoot.collectAsStateWithLifecycle(initialValue = false)
     val autoApply by settingsStore.autoApplyOnStart.collectAsStateWithLifecycle(initialValue = false)
     val applyMode by settingsStore.applyMode.collectAsStateWithLifecycle(initialValue = "packages")
@@ -87,6 +88,7 @@ fun SettingsScreen(
     var showPort by rememberSaveable { mutableStateOf(false) }
     var showBindIp by rememberSaveable { mutableStateOf(false) }
     var showDomain by rememberSaveable { mutableStateOf(false) }
+    var showWorkerDomains by rememberSaveable { mutableStateOf(false) }
     var showSecret by rememberSaveable { mutableStateOf(false) }
 
     val lockHint = stringResource(R.string.settings_stop_first)
@@ -158,6 +160,13 @@ fun SettingsScreen(
                     value = if (customDomainEnabled && customDomain.isNotBlank()) customDomain else stringResource(R.string.setting_default),
                     enabled = !isRunning,
                     onClick = { if (isRunning) locked() else showDomain = true }
+                )
+                SettingRow(
+                    title = stringResource(R.string.setting_cf_worker),
+                    subtitle = stringResource(R.string.setting_cf_worker_desc),
+                    value = if (cfWorkerDomains.isNotBlank()) cfWorkerDomains else stringResource(R.string.setting_default),
+                    enabled = !isRunning,
+                    onClick = { if (isRunning) locked() else showWorkerDomains = true }
                 )
             }
             SettingRow(
@@ -306,6 +315,20 @@ fun SettingsScreen(
             onSave = {
                 scope.launch { settingsStore.saveCustomCfDomain(it.isNotBlank(), it.trim()) }
                 showDomain = false
+            }
+        )
+    }
+
+    if (showWorkerDomains) {
+        InputDialog(
+            title = stringResource(R.string.setting_cf_worker),
+            initial = cfWorkerDomains,
+            keyboardType = KeyboardType.Uri,
+            filter = { it.filter { ch -> ch.isLetterOrDigit() || ch == '.' || ch == '-' || ch == ',' || ch == ' ' } },
+            onDismiss = { showWorkerDomains = false },
+            onSave = {
+                scope.launch { settingsStore.saveCfWorkerDomains(it) }
+                showWorkerDomains = false
             }
         )
     }

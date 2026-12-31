@@ -43,6 +43,8 @@
     <string name="setting_cloudflare">Route via Cloudflare</string>
     <string name="setting_cloudflare_desc">More stable on mobile networks</string>
     <string name="setting_cf_domain">Custom CF domain</string>
+    <string name="setting_cf_worker">Cloudflare Worker</string>
+    <string name="setting_cf_worker_desc">Your own *.workers.dev for mobile networks</string>
     <string name="setting_default">default</string>
     <string name="setting_pool">Connection pool</string>
     <string name="setting_pool_desc">Pre-warmed WebSocket sessions</string>

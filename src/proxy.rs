@@ -525,7 +525,21 @@ pub struct CfWorkerPool {
     idle: Mutex<HashMap<i32, VecDeque<CfWorkerEntry>>>,
     refilling: Mutex<HashSet<i32>>,
     exhausted_until: Mutex<HashMap<String, f64>>,
+    refill_failures: Mutex<HashMap<i32, u32>>,
+    refill_after: Mutex<HashMap<i32, f64>>,
+    try_secure_first: Mutex<bool>,
     cancel_token: CancellationToken,
+}
+
+fn ws_error_is_timeout(exc: &WsError) -> bool {
+    match exc {
+        WsError::Timeout => true,
+        WsError::Io(e) => {
+            e.kind() == std::io::ErrorKind::TimedOut
+                || e.kind() == std::io::ErrorKind::WouldBlock
+        }
+        _ => false,
+    }
 }
 
 impl CfWorkerPool {
@@ -534,6 +548,9 @@ impl CfWorkerPool {
             idle: Mutex::new(HashMap::new()),
             refilling: Mutex::new(HashSet::new()),
             exhausted_until: Mutex::new(HashMap::new()),
+            refill_failures: Mutex::new(HashMap::new()),
+            refill_after: Mutex::new(HashMap::new()),
+            try_secure_first: Mutex::new(true),
             cancel_token,
         }
     }
@@ -576,21 +593,51 @@ impl CfWorkerPool {
             }
             None => {
                 STATS.cf_pool_misses.fetch_add(1, Ordering::Relaxed);
+                self.schedule_refill(dc, fallback_dst, worker_domains).await;
                 None
             }
         }
     }
 
-    async fn schedule_refill(&self, dc: i32, fallback_dst: String, worker_domains: Vec<String>) {
-        {
-            let mut r = self.refilling.lock().await;
-            if r.contains(&dc) {
-                return;
-            }
-            r.insert(dc);
+    /// Если все worker-домены на cooldown, не крутим refill впустую —
+    /// откладываем следующий запуск до первого освободившегося (upstream 324f69f).
+    async fn defer_if_all_workers_paused(&self, dc: i32, worker_domains: &[String]) -> bool {
+        let now_wall = now_unix_f64();
+        let first_available = {
+            let exhausted = self.exhausted_until.lock().await;
+            worker_domains
+                .iter()
+                .map(|d| exhausted.get(d).copied().unwrap_or(now_wall))
+                .fold(f64::INFINITY, f64::min)
+        };
+        if first_available <= now_wall {
+            return false;
         }
-        // PER_DC_LIMIT уважаем через проверку размера в refill.
-        let _ = (fallback_dst, worker_domains);
+        let delay = (first_available - now_wall).max(0.0);
+        self.refill_after
+            .lock()
+            .await
+            .insert(dc, now_monotonic() + delay);
+        true
+    }
+
+    async fn schedule_refill(
+        self: &Arc<Self>,
+        dc: i32,
+        fallback_dst: String,
+        worker_domains: Vec<String>,
+    ) {
+        if POOL_SIZE.load(Ordering::Relaxed) <= 0 || worker_domains.is_empty() {
+            return;
+        }
+        let now = now_monotonic();
+        if *self.refill_after.lock().await.get(&dc).unwrap_or(&0.0) > now {
+            return;
+        }
+        if self.defer_if_all_workers_paused(dc, &worker_domains).await {
+            return;
+        }
+        self.refill_now(dc, fallback_dst, worker_domains).await;
     }
 
     pub async fn refill_now(
@@ -599,6 +646,9 @@ impl CfWorkerPool {
         fallback_dst: String,
         worker_domains: Vec<String>,
     ) {
+        if POOL_SIZE.load(Ordering::Relaxed) <= 0 || worker_domains.is_empty() {
+            return;
+        }
         let should = {
             let mut r = self.refilling.lock().await;
             if r.contains(&dc) {
@@ -615,48 +665,104 @@ impl CfWorkerPool {
         let cancel = self.cancel_token.clone();
         tokio::spawn(async move {
             let _cancel = cancel;
-            {
+            let target = CF_WORKER_PER_DC_LIMIT
+                .min(POOL_SIZE.load(Ordering::Relaxed).max(0) as usize);
+            let need = {
                 let map = pool.idle.lock().await;
                 let cur = map.get(&dc).map(|b| b.len()).unwrap_or(0);
-                if cur >= CF_WORKER_PER_DC_LIMIT.min(POOL_SIZE.load(Ordering::Relaxed).max(0) as usize) {
-                    pool.refilling.lock().await.remove(&dc);
-                    return;
+                cur < target
+            };
+            if need {
+                let result = pool
+                    .connect_one(worker_domains.clone(), fallback_dst, dc, CF_WORKER_POOL_CONNECT_TIMEOUT)
+                    .await;
+                if let Some((ws, domain)) = result {
+                    let mut map = pool.idle.lock().await;
+                    map.entry(dc)
+                        .or_insert_with(VecDeque::new)
+                        .push_back(CfWorkerEntry {
+                            ws,
+                            created: now_monotonic(),
+                            worker_domain: domain,
+                        });
+                    drop(map);
+                    pool.refill_failures.lock().await.remove(&dc);
+                    pool.refill_after.lock().await.remove(&dc);
+                    ldebug!("CF worker pool refilled DC{}: ready", dc);
+                } else if !pool.defer_if_all_workers_paused(dc, &worker_domains).await {
+                    let mut failures = pool.refill_failures.lock().await;
+                    let count = failures.entry(dc).or_insert(0);
+                    *count = count.saturating_add(1);
+                    let exp = (*count - 1).min(12) as i32;
+                    let delay = (CF_WORKER_REFILL_BACKOFF_INITIAL * 2f64.powi(exp))
+                        .min(CF_WORKER_REFILL_BACKOFF_MAX);
+                    drop(failures);
+                    pool.refill_after
+                        .lock()
+                        .await
+                        .insert(dc, now_monotonic() + delay);
+                    linfo!("CF worker pool refill failed for DC{}, retry in {:.0}s", dc, delay);
                 }
-            }
-            if let Some((ws, domain)) = pool
-                .connect_one(worker_domains.clone(), fallback_dst.clone(), dc)
-                .await
-            {
-                let mut map = pool.idle.lock().await;
-                map.entry(dc)
-                    .or_insert_with(VecDeque::new)
-                    .push_back(CfWorkerEntry {
-                        ws,
-                        created: now_monotonic(),
-                        worker_domain: domain,
-                    });
-                ldebug!("CF worker pool refilled DC{}: ready", dc);
             }
             pool.refilling.lock().await.remove(&dc);
         });
     }
 
-    async fn connect_one(
+    /// Одна попытка подключения к worker: TLS/HTTP с переключением режима
+    /// после таймаута и cooldown на 5xx/429/сетевые ошибки (upstream 4a338a0f, 0970820f).
+    pub async fn connect_one(
         &self,
         worker_domains: Vec<String>,
         fallback_dst: String,
         dc: i32,
+        timeout: f64,
     ) -> Option<(RawWebSocket, String)> {
-        let secure = !DISABLE_SECURE.load(Ordering::Relaxed);
+        let disable_secure = DISABLE_SECURE.load(Ordering::Relaxed);
+        let first_secure = *self.try_secure_first.lock().await;
+        let modes: Vec<bool> = if disable_secure {
+            vec![false]
+        } else {
+            vec![first_secure, !first_secure]
+        };
         let query = format!("dst={}&dc={}", fallback_dst, dc);
         let path = format!("/apiws?{}", query);
         for worker_domain in self.available_domains(worker_domains).await {
-            match ws_connect_full_opts(&worker_domain, &worker_domain, &path, 8.0, None, Some(secure))
+            for (idx, &secure) in modes.iter().enumerate() {
+                match ws_connect_full_opts(
+                    &worker_domain,
+                    &worker_domain,
+                    &path,
+                    timeout,
+                    None,
+                    Some(secure),
+                )
                 .await
-            {
-                Ok(ws) => return Some((ws, worker_domain)),
-                Err(exc) => {
-                    self.report_failure(&worker_domain, &exc).await;
+                {
+                    Ok(ws) => {
+                        *self.try_secure_first.lock().await = secure;
+                        ldebug!(
+                            "CF worker DC{} via {} connected (tls={})",
+                            dc,
+                            worker_domain,
+                            secure
+                        );
+                        return Some((ws, worker_domain));
+                    }
+                    Err(exc) => {
+                        ldebug!(
+                            "CF worker DC{} via {} for {} failed (tls={}): {}",
+                            dc,
+                            worker_domain,
+                            fallback_dst,
+                            secure,
+                            exc.compact()
+                        );
+                        if ws_error_is_timeout(&exc) && idx + 1 < modes.len() {
+                            continue;
+                        }
+                        self.report_failure(&worker_domain, &exc).await;
+                        break;
+                    }
                 }
             }
         }
@@ -690,9 +796,49 @@ impl CfWorkerPool {
         domains
     }
 
-    pub async fn report_failure(&self, _worker_domain: &str, _exc: &WsError) {
-        // TODO: picks up 429/daily-limit handling — как в оригинале пока no-op.
-        return;
+    pub async fn report_failure(&self, worker_domain: &str, exc: &WsError) {
+        let now = now_unix_f64();
+        if self
+            .exhausted_until
+            .lock()
+            .await
+            .get(worker_domain)
+            .copied()
+            .unwrap_or(0.0)
+            > now
+        {
+            return;
+        }
+
+        let (exhausted_until, reason) = match exc {
+            WsError::Handshake(h) => {
+                if h.status_code == 429 {
+                    // Free plan: дневной лимит запросов, разблокировка в 00:00 UTC.
+                    let seconds_left = 86400.0 - (now % 86400.0);
+                    (now + seconds_left, "daily request limit".to_string())
+                } else if h.status_code >= 500 {
+                    (now + CF_WORKER_FAILURE_COOLDOWN, format!("HTTP {}", h.status_code))
+                } else {
+                    // 403/404/редирект — проблема маршрута/челлендж, не гасим домен.
+                    return;
+                }
+            }
+            WsError::Io(_) | WsError::Timeout => {
+                (now + CF_WORKER_FAILURE_COOLDOWN, exc.compact())
+            }
+            _ => return,
+        };
+
+        self.exhausted_until
+            .lock()
+            .await
+            .insert(worker_domain.to_string(), exhausted_until);
+        lwarn!(
+            "CF worker {} disabled for {:.0}s: {}",
+            worker_domain,
+            (exhausted_until - now).max(1.0),
+            reason
+        );
     }
 
     pub async fn warmup(self: &Arc<Self>, dc_opt_map: &HashMap<i32, String>) {
@@ -732,6 +878,9 @@ impl CfWorkerPool {
         self.idle.lock().await.clear();
         self.refilling.lock().await.clear();
         self.exhausted_until.lock().await.clear();
+        self.refill_failures.lock().await.clear();
+        self.refill_after.lock().await.clear();
+        *self.try_secure_first.lock().await = true;
     }
 }
 
@@ -1226,7 +1375,9 @@ async fn try_cfproxy_base_domain(
     let domain = format!("kws{}.{}", dc, base_domain);
     ldebug!(" CF try {}", domain);
 
-    let (ws, resolved_ip, err) = cf_connect_domain(&domain, ws_path, 5.0).await;
+    // TLS-first с автоматическим fallback на HTTP при таймауте и
+    // 30-секундным cooldown для проблемного режима (upstream #1775).
+    let (ws, resolved_ip, err) = cf_connect_domain_fallback(&domain, ws_path, 5.0).await;
     if let Some(e) = err {
         // Cooldown ставим ТОЛЬКО при HTTP 429, иначе любой reset/timeout
         // выжигал бы домены и плодил лавину cooldown.
@@ -1369,7 +1520,9 @@ where
     let use_cf = CFPROXY_ENABLED.load(Ordering::Relaxed) && !is_test;
     let worker_domains = CF_WORKER_DOMAINS.read().clone();
     let ws_path = ws_path_for(is_test);
-    let secure_port = if DISABLE_SECURE.load(Ordering::Relaxed) { 80 } else { 443 };
+    // Прямой TCP-fallback к Telegram DC всегда идёт на 443 (как в upstream),
+    // независимо от --no-secure для Cloudflare.
+    let secure_port = 443;
     let use_worker = !worker_domains.is_empty() && !fallback_dst.is_empty() && !is_test;
 
     // Шаг 1: worker-ws (без halves) — порт _cfproxy_worker_fallback.
@@ -1385,39 +1538,22 @@ where
             );
             Some(ws)
         } else {
-            let secure = !DISABLE_SECURE.load(Ordering::Relaxed);
-            let query = format!("dst={}&dc={}", fallback_dst, dc);
-            let path = format!("/apiws?{}", query);
-            let mut found = None;
-            for worker_domain in pools.cf_worker.available_domains(worker_domains.clone()).await {
-                linfo!(
-                    "[{}] DC{}{} -> trying CF worker {} for {}",
-                    label, dc, m_tag, worker_domain, fallback_dst
-                );
-                match ws_connect_full_opts(
-                    &worker_domain,
-                    &worker_domain,
-                    &path,
-                    10.0,
-                    None,
-                    Some(secure),
-                )
+            // connect_one сам перебирает TLS/HTTP при таймауте и ставит
+            // cooldown на упавший worker (порт _CfWorkerPool.connect_one).
+            match pools
+                .cf_worker
+                .connect_one(worker_domains.clone(), fallback_dst.clone(), dc, 10.0)
                 .await
-                {
-                    Ok(ws) => {
-                        found = Some(ws);
-                        break;
-                    }
-                    Err(exc) => {
-                        pools.cf_worker.report_failure(&worker_domain, &exc).await;
-                        lwarn!(
-                            "[{}] DC{}{} CF worker {} failed: {}",
-                            label, dc, m_tag, worker_domain, exc.compact()
-                        );
-                    }
+            {
+                Some((ws, worker_domain)) => {
+                    linfo!(
+                        "[{}] DC{}{} -> CF worker {} for {}",
+                        label, dc, m_tag, worker_domain, fallback_dst
+                    );
+                    Some(ws)
                 }
+                None => None,
             }
-            found
         };
         if let Some(ws) = worker_ws {
             STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);

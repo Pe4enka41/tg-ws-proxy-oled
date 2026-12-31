@@ -31,6 +31,7 @@ object ProxyController {
         val cfEnabled = settingsStore.cfproxyEnabled.first()
         val customCfDomainEnabled = settingsStore.customCfDomainEnabled.first()
         val customCfDomain = settingsStore.customCfDomain.first().trim()
+        val cfWorkerDomains = settingsStore.cfWorkerDomains.first().trim()
         val secretKey = ensureSecretKey(settingsStore)
 
         val parsedIps = buildList {
@@ -66,6 +67,10 @@ object ProxyController {
                 putExtra(
                     ProxyService.EXTRA_CFPROXY_DOMAIN,
                     if (customCfDomainEnabled && cfEnabled) customCfDomain else ""
+                )
+                putExtra(
+                    ProxyService.EXTRA_CF_WORKER_DOMAINS,
+                    if (cfEnabled) cfWorkerDomains else ""
                 )
                 putExtra(ProxyService.EXTRA_SECRET_KEY, secretKey)
             }

@@ -60,6 +60,7 @@ pub const FRONTING_SNI: &str = "sprinthost.ru";
 // proxy/pool.py::_CfWorkerPool
 pub const CF_WORKER_POOL_MAX_AGE: f64 = 100.0;
 pub const CF_WORKER_PER_DC_LIMIT: usize = 1;
+pub const CF_WORKER_POOL_CONNECT_TIMEOUT: f64 = 8.0;
 
 // WS пути — proxy/utils.py
 pub const WS_PATH: &str = "/apiws";
@@ -75,6 +76,13 @@ pub const CFPROXY_FALLBACK_PARALLEL: usize = 2;
 pub const CFPROXY_429_COOLDOWN: Duration = Duration::from_secs(45);
 pub const CFPROXY_429_MAX_COOLDOWN: Duration = Duration::from_secs(300);
 pub const CFPROXY_GLOBAL_PARALLEL: usize = 4;
+// proxy/cf_websocket.py: cooldown and growing per-attempt timeouts.
+pub const CF_TIMEOUT_COOLDOWN: Duration = Duration::from_secs(30);
+pub const CF_CONNECT_TIMEOUTS: [f64; 5] = [3.0, 3.0, 5.0, 5.0, 10.0];
+// proxy/pool.py::_CfWorkerPool
+pub const CF_WORKER_FAILURE_COOLDOWN: f64 = 60.0;
+pub const CF_WORKER_REFILL_BACKOFF_INITIAL: f64 = 1.0;
+pub const CF_WORKER_REFILL_BACKOFF_MAX: f64 = 3600.0;
 
 pub static RECV_BUF: AtomicI32 = AtomicI32::new(DEFAULT_RECV_BUF as i32);
 pub static SEND_BUF: AtomicI32 = AtomicI32::new(DEFAULT_SEND_BUF as i32);
@@ -82,7 +90,10 @@ pub static BUFFER_SIZE: AtomicI32 = AtomicI32::new(256 * 1024);
 pub static POOL_SIZE: AtomicI32 = AtomicI32::new(DEFAULT_POOL_SZ);
 pub static LOG_VERBOSE: AtomicBool = AtomicBool::new(false);
 // proxy/config.py::ProxyConfig — мобильные эквиваленты
-pub static DISABLE_SECURE: AtomicBool = AtomicBool::new(true);
+// Как в ProxyConfig.disable_secure = False из upstream: по умолчанию TLS (443).
+// Plain HTTP (80) — только запасной режим после таймаута TLS; на мобильных
+// операторах HTTP-upgrade часто режется DPI (issue #1775).
+pub static DISABLE_SECURE: AtomicBool = AtomicBool::new(false);
 pub static FORCE_TEST_DC: AtomicBool = AtomicBool::new(false);
 pub static PROXY_PROTOCOL: AtomicBool = AtomicBool::new(false);
 

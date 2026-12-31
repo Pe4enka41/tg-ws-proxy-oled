@@ -43,6 +43,8 @@
     <string name="setting_cloudflare">Через Cloudflare</string>
     <string name="setting_cloudflare_desc">Стабильнее на мобильных сетях</string>
     <string name="setting_cf_domain">Свой домен CF</string>
+    <string name="setting_cf_worker">Cloudflare Worker</string>
+    <string name="setting_cf_worker_desc">Свой *.workers.dev для мобильных сетей</string>
     <string name="setting_default">по умолчанию</string>
     <string name="setting_pool">Пул соединений</string>
     <string name="setting_pool_desc">Готовые WebSocket-сессии</string>

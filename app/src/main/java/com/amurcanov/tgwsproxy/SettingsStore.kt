@@ -39,6 +39,7 @@ class SettingsStore(private val context: Context) {
         val CFPROXY_ENABLED = booleanPreferencesKey("cfproxy_enabled")
         val CUSTOM_CF_DOMAIN_ENABLED = booleanPreferencesKey("custom_cf_domain_enabled")
         val CUSTOM_CF_DOMAIN = stringPreferencesKey("custom_cf_domain")
+        val CF_WORKER_DOMAINS = stringPreferencesKey("cf_worker_domains")
         val AUTO_START_ON_BOOT = booleanPreferencesKey("auto_start_on_boot")
         val AUTO_APPLY_ON_START = booleanPreferencesKey("auto_apply_on_start")
         val APPLY_MODE = stringPreferencesKey("apply_mode")
@@ -76,6 +77,7 @@ class SettingsStore(private val context: Context) {
     val cfproxyEnabled: Flow<Boolean> = context.dataStore.data.map { it[Keys.CFPROXY_ENABLED] ?: true }
     val customCfDomainEnabled: Flow<Boolean> = context.dataStore.data.map { it[Keys.CUSTOM_CF_DOMAIN_ENABLED] ?: false }
     val customCfDomain: Flow<String> = context.dataStore.data.map { it[Keys.CUSTOM_CF_DOMAIN] ?: "" }
+    val cfWorkerDomains: Flow<String> = context.dataStore.data.map { it[Keys.CF_WORKER_DOMAINS] ?: "" }
     val autoStartOnBoot: Flow<Boolean> = context.dataStore.data.map { it[Keys.AUTO_START_ON_BOOT] ?: false }
     val autoApplyOnStart: Flow<Boolean> = context.dataStore.data.map { it[Keys.AUTO_APPLY_ON_START] ?: false }
     val applyMode: Flow<String> = context.dataStore.data.map { it[Keys.APPLY_MODE] ?: "packages" }
@@ -151,6 +153,10 @@ class SettingsStore(private val context: Context) {
             it[Keys.CUSTOM_CF_DOMAIN_ENABLED] = enabled
             it[Keys.CUSTOM_CF_DOMAIN] = domain
         }
+    }
+
+    suspend fun saveCfWorkerDomains(domains: String) {
+        context.dataStore.edit { it[Keys.CF_WORKER_DOMAINS] = domains.trim() }
     }
 
     suspend fun migrateLegacyDefaults() {

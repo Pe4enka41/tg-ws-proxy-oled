@@ -1,13 +1,85 @@
 use crate::config::*;
-use crate::ws::{is_http_status_error, ws_connect_once, RawWebSocket, WsError};
+use crate::ws::{is_http_status_error, ws_connect_once_full, RawWebSocket, WsError};
 use crate::{ldebug, lerror, linfo, lwarn};
+use once_cell::sync::Lazy;
+use parking_lot::RwLock;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
-use once_cell::sync::Lazy;
 static CFPROXY_SEM: Lazy<Semaphore> = Lazy::new(|| Semaphore::new(CFPROXY_GLOBAL_PARALLEL));
+
+// ---------------------------------------------------------------------------
+// TLS/HTTP fallback state — порт proxy/cf_websocket.py
+// ---------------------------------------------------------------------------
+
+// Ключ: (домен, use_tls). После таймаута режим не трогаем 30 секунд.
+static CF_TIMEOUT_UNTIL: Lazy<RwLock<HashMap<(String, bool), Instant>>> =
+    Lazy::new(|| RwLock::new(HashMap::new()));
+static CF_TLS_OK: AtomicI64 = AtomicI64::new(0);
+static CF_NO_TLS_OK: AtomicI64 = AtomicI64::new(0);
+
+pub fn clear_cf_timeouts() {
+    CF_TIMEOUT_UNTIL.write().clear();
+    CF_TLS_OK.store(0, Ordering::Relaxed);
+    CF_NO_TLS_OK.store(0, Ordering::Relaxed);
+}
+
+pub fn cf_prefers_tls() -> bool {
+    CF_TLS_OK.load(Ordering::Relaxed) >= CF_NO_TLS_OK.load(Ordering::Relaxed)
+}
+
+fn record_cf_mode(secure: bool) {
+    if secure {
+        CF_TLS_OK.fetch_add(1, Ordering::Relaxed);
+    } else {
+        CF_NO_TLS_OK.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub fn cf_timeout_cooldown_remaining(domain: &str, secure: bool) -> Option<Duration> {
+    let now = Instant::now();
+    let map = CF_TIMEOUT_UNTIL.read();
+    let until = *map.get(&(domain.to_string(), secure))?;
+    if until > now {
+        Some(until - now)
+    } else {
+        None
+    }
+}
+
+fn mark_cf_timeout(domain: &str, secure: bool) {
+    let now = Instant::now();
+    {
+        let mut map = CF_TIMEOUT_UNTIL.write();
+        map.retain(|_, until| *until > now);
+        map.insert((domain.to_string(), secure), now + CF_TIMEOUT_COOLDOWN);
+    }
+    lwarn!(
+        " CF WebSocket timed out (host={} tls={}); retry in {:.0}s",
+        domain,
+        secure,
+        CF_TIMEOUT_COOLDOWN.as_secs_f64()
+    );
+}
+
+fn clear_cf_timeout(domain: &str, secure: bool) {
+    CF_TIMEOUT_UNTIL.write().remove(&(domain.to_string(), secure));
+}
+
+fn is_timeout_error(err: &WsError) -> bool {
+    match err {
+        WsError::Timeout => true,
+        WsError::Io(e) => {
+            e.kind() == std::io::ErrorKind::TimedOut
+                || e.kind() == std::io::ErrorKind::WouldBlock
+        }
+        _ => false,
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Domain decoding
@@ -90,6 +162,7 @@ pub fn merge_cfproxy_domains(lists: &[Vec<String>]) -> Vec<String> {
 
 pub fn clear_cfproxy_429_cooldowns() {
     CFPROXY_429.write().clear();
+    clear_cf_timeouts();
 }
 
 pub fn clear_cfproxy_429_cooldown(domain: &str) {
@@ -579,6 +652,7 @@ pub async fn cf_connect_domain(
     domain: &str,
     path: &str,
     timeout: f64,
+    secure: bool,
 ) -> (Option<RawWebSocket>, String, Option<WsError>) {
     let path = if path.is_empty() { "/apiws" } else { path };
 
@@ -589,7 +663,7 @@ pub async fn cf_connect_domain(
     }
 
     let host_timeout = new_timed_attempt_timeout(phase_timeout, phase_timeout);
-    match ws_connect_once(domain, domain, path, host_timeout).await {
+    match ws_connect_once_full(domain, domain, path, host_timeout, None, secure).await {
         Ok(ws) => return (Some(ws), String::new(), None),
         Err(host_err) => {
             if is_http_status_error(&host_err, 429) {
@@ -602,12 +676,86 @@ pub async fn cf_connect_domain(
             }
             ldebug!(" CF DNS {} -> {}", domain, resolved_ip);
             let ip_timeout = new_timed_attempt_timeout(phase_timeout, phase_timeout);
-            match ws_connect_once(&resolved_ip, domain, path, ip_timeout).await {
+            match ws_connect_once_full(&resolved_ip, domain, path, ip_timeout, None, secure).await
+            {
                 Ok(ws) => (Some(ws), resolved_ip, None),
                 Err(e) => (None, resolved_ip, Some(e)),
             }
         }
     }
+}
+
+/// Как connect_cf_domains для одного домена: сначала предпочтительный режим
+/// (TLS по умолчанию), а после таймаута — второй режим, если он не в cooldown.
+/// Возвращает (ws, resolved_ip, last_error).
+pub async fn cf_connect_domain_fallback(
+    domain: &str,
+    path: &str,
+    timeout: f64,
+) -> (Option<RawWebSocket>, String, Option<WsError>) {
+    let disable_secure = DISABLE_SECURE.load(Ordering::Relaxed);
+    let preferred = cf_prefers_tls();
+    let mut modes = Vec::with_capacity(2);
+    if disable_secure {
+        modes.push(false);
+    } else if preferred {
+        modes.push(true);
+        modes.push(false);
+    } else {
+        modes.push(false);
+        modes.push(true);
+    }
+
+    let mut last_err: Option<WsError> = None;
+    let mut last_ip = String::new();
+    let mut timeouts = 0usize;
+    let mut attempted = false;
+
+    for &secure in modes.iter() {
+        if let Some(remaining) = cf_timeout_cooldown_remaining(domain, secure) {
+            ldebug!(
+                " CF skip {} tls={}: timeout cooldown {:.0}s",
+                domain,
+                secure,
+                remaining.as_secs_f64().ceil()
+            );
+            continue;
+        }
+        attempted = true;
+        let attempt_timeout = CF_CONNECT_TIMEOUTS
+            .get(timeouts)
+            .copied()
+            .unwrap_or(10.0)
+            .min(timeout);
+        let (ws, ip, err) =
+            cf_connect_domain(domain, path, attempt_timeout, secure).await;
+        if let Some(ws) = ws {
+            clear_cf_timeout(domain, secure);
+            record_cf_mode(secure);
+            return (Some(ws), ip, None);
+        }
+        let err = match err {
+            Some(e) => e,
+            None => WsError::Other("connect failed".to_string()),
+        };
+        let timed_out = is_timeout_error(&err) || matches!(err, WsError::Timeout);
+        if timed_out {
+            mark_cf_timeout(domain, secure);
+            timeouts += 1;
+        }
+        last_err = Some(err);
+        last_ip = ip;
+        // Non-timeout failures (HTTP challenge/429) не переключают режим —
+        // как в оригинале, идём к следующему домену.
+        if !timed_out {
+            break;
+        }
+    }
+
+    if !attempted {
+        last_err = Some(WsError::Other("all modes in timeout cooldown".to_string()));
+    }
+    (None, last_ip, last_err)
 }
 
 pub fn log_cf_conn_error(msg: &str, err: &WsError) {
@@ -626,4 +774,53 @@ pub fn log_cf_conn_error(msg: &str, err: &WsError) {
 // активный домен set/save
 pub fn set_active_domain_and_save(_chosen: &str) {
     // Больше не используется для файлов. Балансер обновляется внутри proxy.rs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Живой тест: требует сеть. Запуск: cargo test --lib -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore = "live network"]
+    async fn live_cf_tls_and_plain_fallback() {
+        let domain = "kws2.pclead.co.uk";
+        clear_cf_timeouts();
+        DISABLE_SECURE.store(false, Ordering::Relaxed);
+
+        let (ws, _, err) = cf_connect_domain_fallback(domain, "/apiws", 5.0).await;
+        assert!(err.is_none(), "TLS connect failed: {:?}", err.map(|e| e.compact()));
+        let ws = ws.expect("no ws");
+        assert!(ws.secure, "default mode must use TLS");
+        ws.close().await;
+
+        // Явный no-secure (как раньше было по умолчанию) тоже должен работать.
+        clear_cf_timeouts();
+        DISABLE_SECURE.store(true, Ordering::Relaxed);
+        let (ws, _, err) = cf_connect_domain_fallback(domain, "/apiws", 5.0).await;
+        assert!(err.is_none(), "plain connect failed: {:?}", err.map(|e| e.compact()));
+        let ws = ws.expect("no ws");
+        assert!(!ws.secure);
+        ws.close().await;
+
+        DISABLE_SECURE.store(false, Ordering::Relaxed);
+        clear_cf_timeouts();
+    }
+
+    #[test]
+    fn timeout_cooldown_marks_and_expires() {
+        clear_cf_timeouts();
+        let domain = "example-cooldown.co.uk";
+        assert!(cf_timeout_cooldown_remaining(domain, true).is_none());
+        mark_cf_timeout(domain, true);
+        assert!(cf_timeout_cooldown_remaining(domain, true).is_some());
+        assert!(cf_timeout_cooldown_remaining(domain, false).is_none());
+        clear_cf_timeout(domain, true);
+        assert!(cf_timeout_cooldown_remaining(domain, true).is_none());
+        assert!(cf_prefers_tls());
+        record_cf_mode(false);
+        assert!(!cf_prefers_tls());
+        clear_cf_timeouts();
+        assert!(cf_prefers_tls());
+    }
 }
