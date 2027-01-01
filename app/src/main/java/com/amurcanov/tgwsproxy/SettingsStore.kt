@@ -22,6 +22,15 @@ class SettingsStore(private val context: Context) {
         private const val LEGACY_DIRECT_DC_IP = "149.154.167.220"
         const val DEFAULT_LOG_SHOW_INFO = true
         const val DEFAULT_LOG_SHOW_ERROR = false
+
+        private fun isValidSecretKey(value: String): Boolean =
+            value.length == 32 && value.all { it.isDigit() || it.lowercaseChar() in 'a'..'f' }
+
+        fun generateSecretKey(): String {
+            val bytes = ByteArray(16)
+            java.security.SecureRandom().nextBytes(bytes)
+            return bytes.joinToString("") { "%02x".format(it) }
+        }
     }
 
     private object Keys {
@@ -90,6 +99,27 @@ class SettingsStore(private val context: Context) {
 
     suspend fun saveSecretKey(key: String) {
         context.dataStore.edit { it[Keys.SECRET_KEY] = key }
+    }
+
+    /**
+     * Atomically returns the saved proxy secret, generating and persisting a new
+     * one only when the stored value is missing or invalid. Never overwrite an
+     * existing key: Telegram remembers the secret from the proxy link, so a
+     * changed key makes every proxied connection fail the handshake.
+     */
+    suspend fun getOrCreateSecretKey(): String {
+        var result = ""
+        context.dataStore.edit { prefs ->
+            val current = prefs[Keys.SECRET_KEY]?.trim().orEmpty()
+            if (isValidSecretKey(current)) {
+                result = current
+            } else {
+                val generated = generateSecretKey()
+                prefs[Keys.SECRET_KEY] = generated
+                result = generated
+            }
+        }
+        return result
     }
 
     suspend fun saveThemeMode(mode: String) {

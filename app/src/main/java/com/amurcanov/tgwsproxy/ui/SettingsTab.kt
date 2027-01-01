@@ -338,9 +338,7 @@ fun SettingsScreen(
             secret = secret,
             canRegenerate = !isRunning,
             onRegenerate = {
-                val bytes = ByteArray(16)
-                java.security.SecureRandom().nextBytes(bytes)
-                val generated = bytes.joinToString("") { "%02x".format(it) }
+                val generated = SettingsStore.generateSecretKey()
                 scope.launch { settingsStore.saveSecretKey(generated) }
             },
             onDismiss = { showSecret = false }

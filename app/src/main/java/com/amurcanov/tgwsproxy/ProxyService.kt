@@ -43,6 +43,7 @@ class ProxyService : Service() {
     private var lastCfPriority: Boolean = true
     private var lastCfDomain: String = ""
     private var lastCfWorkerDomains: String = ""
+    @Volatile
     private var lastSecretKey: String = ""
 
     companion object {
@@ -200,11 +201,23 @@ class ProxyService : Service() {
             }
 
             try {
+                // The saved key is authoritative. A service re-delivered by the
+                // system may carry an older intent, so refresh it from DataStore
+                // to keep the engine and the Telegram link in sync.
+                val effectiveSecret = try {
+                    kotlinx.coroutines.runBlocking {
+                        SettingsStore(applicationContext).getOrCreateSecretKey()
+                    }
+                } catch (_: Throwable) {
+                    secretKey
+                }
+                lastSecretKey = effectiveSecret
+
                 NativeProxy.setPoolSize(poolSize)
                 NativeProxy.setCfProxyCacheDir(cacheDir.absolutePath)
                 NativeProxy.setCfProxyConfig(cfEnabled, cfPriority, cfDomain)
                 NativeProxy.setCfWorkerDomains(if (cfEnabled) cfWorkerDomains else "")
-                val result = NativeProxy.startProxy(bindIp, port, ips, secretKey, 1)
+                val result = NativeProxy.startProxy(bindIp, port, ips, effectiveSecret, 1)
                 if (result == 0) {
                     serviceScope.launch {
                         if (!stopInProgress) {

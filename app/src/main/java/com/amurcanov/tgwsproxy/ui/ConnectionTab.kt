@@ -72,7 +72,7 @@ fun HomeScreen(settingsStore: SettingsStore) {
     val port by settingsStore.port.collectAsStateWithLifecycle(initialValue = "1445")
     val bindIp by settingsStore.bindIp.collectAsStateWithLifecycle(initialValue = "127.0.0.1")
     val cfEnabled by settingsStore.cfproxyEnabled.collectAsStateWithLifecycle(initialValue = true)
-    val secretKey by settingsStore.secretKey.collectAsStateWithLifecycle(initialValue = "")
+    val secretKey by settingsStore.secretKey.collectAsStateWithLifecycle(initialValue = null)
     val applyMode by settingsStore.applyMode.collectAsStateWithLifecycle(initialValue = "packages")
     val autoApply by settingsStore.autoApplyOnStart.collectAsStateWithLifecycle(initialValue = false)
 
@@ -95,11 +95,12 @@ fun HomeScreen(settingsStore: SettingsStore) {
     }
 
     // Keep a stable key for the local proxy, generated once and reused.
+    // Wait for DataStore to emit its stored value (null = not loaded yet) before
+    // checking emptiness; otherwise every app launch overwrites the saved key.
     LaunchedEffect(secretKey) {
-        if (secretKey.isEmpty()) {
-            val bytes = ByteArray(16)
-            java.security.SecureRandom().nextBytes(bytes)
-            settingsStore.saveSecretKey(bytes.joinToString("") { "%02x".format(it) })
+        val current = secretKey
+        if (current != null && current.isBlank()) {
+            settingsStore.getOrCreateSecretKey()
         }
     }
 
@@ -111,7 +112,7 @@ fun HomeScreen(settingsStore: SettingsStore) {
     }
 
     val proxyUrl = remember(bindIp, port, secretKey) {
-        val secret = secretKey.ifBlank { "00000000000000000000000000000000" }
+        val secret = secretKey?.takeIf { it.isNotBlank() } ?: "00000000000000000000000000000000"
         "https://t.me/proxy?server=$bindIp&port=$port&secret=dd$secret"
     }
 
